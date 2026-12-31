@@ -1,4 +1,6 @@
 """First-hop router guarantees (originally W3's bridge tests), now checked against the W1 intake router."""
+import json
+import os
 import pathlib
 import tempfile
 from unittest.mock import AsyncMock
@@ -10,9 +12,11 @@ from a2a.types import TaskState
 from common.envelope import TaskEnvelope
 from harness.ingest import consumer, dispatch
 from harness.ingest.dispatch import Dispatcher
+from harness.ingest.memory import Memory
 from harness.ingest.pipeline import case_id_for, process
 from harness.ingest.vault import Vault
 from harness.pool import CONFIG_PATH, Pool
+from router.main import use_verified_directory
 
 
 def event():
@@ -57,7 +61,6 @@ async def test_case_hint_is_not_an_authoritative_case(monkeypatch, dead_pool, tm
     sender = AsyncMock()
     monkeypatch.setattr(dispatch, "send_task", sender)
     from harness.ingest.context import ContextStore
-    from harness.ingest.memory import Memory
     res = await process(dead_pool, Vault(tmp / "v.sqlite"), Dispatcher(tmp / "d.sqlite"), value,
                         memory=Memory(tmp / "m.sqlite"), context=ContextStore(""))
     assert res["status"] == "triage" and "case_hint is not authoritative" in res["route"]["reason"]
@@ -158,3 +161,55 @@ async def test_dispatch_uses_router_identity_and_redis_queue_time(monkeypatch):
     payload = db.mutate.call_args.args[1]
     assert payload["write_id"] == "dispatch:1000-0:triage" and payload["event_id"] == "redis:1000-0"
     assert payload["queue_ms"] == 123 and payload["case_id"] == ""
+
+
+# ---- verified carrier directory (SOURCE_DATA_PATH) ----
+SPOOFED = {"carrier_id": "C1", "invoice_carrier_usdot": "999", "remit_to": {"name": "Someone Else"}}
+
+
+def export(path):
+    path.write_text(json.dumps({"companies": {"C1": {"legal_name": "Real Carrier LLC", "usdot": "123"}}}))
+
+
+@pytest.fixture
+def source_env(monkeypatch, tmp):
+    """No configured path, the Maincloud backend, and an ingest data directory of our own."""
+    monkeypatch.setenv("SOURCE_DATA_PATH", "")   # restored afterwards; the router assigns it
+    monkeypatch.setenv("SOURCE_DATA_BACKEND", "spacetime")
+    monkeypatch.setenv("SOURCE_EXPORT_PATH", "")
+    monkeypatch.setenv("SIM_DATA_DIR", str(tmp))
+    return monkeypatch
+
+
+def test_unset_source_path_uses_the_export_ingest_writes(source_env, tmp, caplog):
+    export(tmp / "source.json")
+    with caplog.at_level("INFO", logger="router"):
+        assert use_verified_directory() == 1
+    assert "1 verified companies" in caplog.text
+    notes = Memory(tmp / "m.sqlite").identity_signals("carrier_invoice.received", SPOOFED)
+    assert len(notes) == 2 and all("directory" in note for note in notes)
+
+
+def test_configured_source_path_wins_over_the_local_export(source_env, tmp):
+    export(tmp / "source.json")
+    other = tmp / "elsewhere.json"
+    other.write_text(json.dumps({"companies": {"C1": {"usdot": "999"}, "C2": {"usdot": "5"}}}))
+    source_env.setenv("SOURCE_DATA_PATH", str(other))
+    assert use_verified_directory() == 2
+    assert os.environ["SOURCE_DATA_PATH"] == str(other)
+
+
+@pytest.mark.parametrize("content", [None, "{", "[]", "{}", '{"companies": {}}', '{"companies": []}'])
+def test_missing_or_empty_directory_is_logged(source_env, tmp, caplog, content):
+    if content is not None:
+        (tmp / "source.json").write_text(content)
+    assert use_verified_directory() == 0
+    assert "no verified carrier directory" in caplog.text
+
+
+def test_directory_written_after_the_router_starts_is_picked_up(source_env, tmp):
+    assert use_verified_directory() == 0
+    memory = Memory(tmp / "m.sqlite")
+    assert memory.identity_signals("carrier_invoice.received", SPOOFED) == []
+    export(tmp / "source.json")
+    assert len(memory.identity_signals("carrier_invoice.received", SPOOFED)) == 2

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import re
 from datetime import UTC, date, datetime, timedelta
 
@@ -15,7 +16,8 @@ from scripts.spacetime_cloud import DATABASE, SERVER, accounting_periods
 REAL_READER = verify.Reader
 NOW = datetime(2026, 10, 24, 12, 0, 0, tzinfo=UTC)
 QUERY = re.compile(r'^SELECT (?P<cols>.+?) FROM "?(?P<table>\w+)"?(?: WHERE (?P<where>.+))?$')
-CONDITION = re.compile(r"^(\w+) (=|!=) '((?:[^']|'')*)'$")
+CONDITION = re.compile(r"^(\w+) (=|!=|>) '((?:[^']|'')*)'$")
+COMPARE = {"=": operator.eq, "!=": operator.ne, ">": operator.gt}
 
 
 def stamp(seconds_ago: float) -> str:
@@ -23,7 +25,7 @@ def stamp(seconds_ago: float) -> str:
 
 
 class FakeSql:
-    """Serves the module's fixed SELECTs: projection, ``col = 'v'`` / ``col != 'v'`` joined by AND."""
+    """Serves the module's fixed SELECTs: projection, ``col = 'v'`` (also ``!=``, ``>``) joined by AND."""
 
     def __init__(self, tables: dict[str, list[dict]]):
         self.tables = tables
@@ -31,6 +33,7 @@ class FakeSql:
         self.reads: dict[str, int] = {}
         self.requests: list[httpx.Request] = []
         self.queries: list[str] = []
+        self.failing: set[str] = set()  # tables whose reads answer HTTP 400, as an unpublished table does
         self.transport = httpx.MockTransport(self.handle)
 
     def handle(self, request):
@@ -44,6 +47,8 @@ class FakeSql:
         match = QUERY.fullmatch(sql)
         assert match, sql
         table = match["table"]
+        if table in self.failing:
+            return httpx.Response(400)
         if table in self.snapshots:
             index = self.reads.get(table, 0)
             self.reads[table] = index + 1
@@ -52,9 +57,9 @@ class FakeSql:
             rows = self.tables[table]
         for condition in (match["where"] or "").split(" AND "):
             if condition:
-                column, operator, value = CONDITION.fullmatch(condition).groups()
+                column, compare, value = CONDITION.fullmatch(condition).groups()
                 value = value.replace("''", "'")
-                rows = [row for row in rows if (row[column] == value) == (operator == "=")]
+                rows = [row for row in rows if COMPARE[compare](row[column], value)]
         columns = match["cols"].split(", ")
         return httpx.Response(200, json=[{
             "schema": {"elements": [{"name": {"some": column}} for column in columns]},
@@ -67,6 +72,11 @@ class FakeSql:
 def agent_rows(seconds_ago=10, port_base=9100):
     return [{"name": name, "status": "online", "card_url": f"http://127.0.0.1:{port_base + index}",
              "last_seen": stamp(seconds_ago)} for index, name in enumerate(AGENTS)]
+
+
+def heartbeats(per_agent=20, *, every=15.0, names=AGENTS):
+    return [{"agent": name, "action": "agent_heartbeat", "ts": stamp(1 + index * every)}
+            for name in names for index in range(per_agent)]
 
 
 def outbox(event, *, status="done", created=300.0, waited=1.2, case="CASE-1", error=""):
@@ -83,6 +93,7 @@ def healthy():
     return {
         "agent_config": [{"agent": name, "model": "auto", "enabled": True} for name in AGENTS],
         "agent": agent_rows(),
+        "change_set": heartbeats(),
         "accounting_period": [{"period": p, "status": "open"} for p in accounting_periods(NOW.date())],
         "source_record": [
             {"id": "case:CASE-1", "updated_at": stamp(310),
@@ -191,6 +202,47 @@ def test_heartbeat_fails_for_a_missing_agent_row():
     assert "risk: no agent row" in check.details
 
 
+# --- one fleet ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("per_agent", "status"), [(18, "PASS"), (20, "PASS"), (24, "PASS"), (25, "FAIL"), (38, "FAIL")])
+def test_one_fleet_limit_separates_one_process_from_two(per_agent, status):
+    tables = {**healthy(), "change_set": heartbeats(per_agent, every=290 / per_agent)}
+    check, _ = run_check(verify.check_one_fleet, tables, NOW)
+    assert check.status == status
+    assert ("0/9" if status == "FAIL" else "9/9") in check.title
+
+
+def test_a_second_fleet_on_the_same_ports_fails_the_run_although_no_card_moves():
+    tables = healthy()
+    tables["change_set"] += heartbeats()
+    fake = FakeSql(tables)
+    fake.snapshots["agent"] = [agent_rows(seconds_ago=30), agent_rows(seconds_ago=10)]
+    reader = fake.reader()
+    try:
+        checks = verify.run(reader, heartbeat_wait=20, sleep=lambda _: None, clock=lambda: NOW)
+    finally:
+        reader.close()
+    assert [check.title.split(":")[0] for check in checks if check.status == "FAIL"] == ["one fleet"]
+    assert checks[1].status == "PASS"
+
+
+def test_one_fleet_names_only_the_crowded_agent_and_ignores_older_and_other_writes():
+    tables = healthy()
+    tables["change_set"] += heartbeats(names=["risk"])
+    tables["change_set"] += [{"agent": "carrier_ap", "action": "agent_heartbeat", "ts": stamp(301 + n)} for n in range(50)]
+    tables["change_set"] += [{"agent": "carrier_ap", "action": "append_audit", "ts": stamp(n)} for n in range(50)]
+    check, _ = run_check(verify.check_one_fleet, tables, NOW)
+    assert check.status == "FAIL"
+    assert "8/9" in check.title
+    assert "risk: 40 heartbeats, more than one process" in check.details
+    assert "carrier_ap: 20 heartbeats" in check.details
+
+
+def test_one_fleet_has_nothing_to_compare_before_the_agents_start():
+    check, _ = run_check(verify.check_one_fleet, {**healthy(), "change_set": []}, NOW)
+    assert check.status == "INFO"
+
+
 # --- accounting periods ---------------------------------------------------------------------------
 
 def test_periods_pass_when_the_whole_window_is_open():
@@ -219,7 +271,7 @@ def test_periods_window_follows_the_clock_date():
 
 # --- case chain -----------------------------------------------------------------------------------
 
-def test_case_chain_defaults_to_the_newest_queued_or_accepted_dispatch():
+def test_case_chain_defaults_to_the_newest_delivered_dispatch():
     tables = healthy()
     tables["dispatch"] += [dispatch("OLD", case="CASE-OLD", created=3000),
                            dispatch("BAD", case="CASE-BAD", status="failed", task="", created=10)]
@@ -228,6 +280,45 @@ def test_case_chain_defaults_to_the_newest_queued_or_accepted_dispatch():
     assert check.status == "PASS"
     queried = " ".join(fake.queries)
     assert "CASE-BAD" not in queried
+
+
+def test_case_chain_passes_over_a_dispatch_queued_a_moment_ago():
+    tables = healthy()
+    tables["dispatch"].append(dispatch("NEW", case="CASE-NEW", status="queued", task="", created=1, waited=0))
+    check, _ = run_check(verify.check_case_chain, tables, None, NOW)
+    assert (check.title, check.status) == ("case chain for CASE-1", "PASS")
+
+
+def test_case_chain_traces_a_dispatch_stuck_in_the_queue():
+    tables = healthy()
+    tables["dispatch"].append(dispatch("STUCK", case="CASE-STUCK", status="queued", task="", created=61, waited=0))
+    check, _ = run_check(verify.check_case_chain, tables, None, NOW)
+    assert (check.title, check.status) == ("case chain for CASE-STUCK", "FAIL")
+
+
+def test_case_chain_traces_a_fresh_queued_dispatch_when_nothing_was_delivered():
+    tables = healthy()
+    tables["dispatch"] = [dispatch("NEW", status="queued", task="", created=5, waited=0),
+                          dispatch("T", case="CASE-T", status="triage", task="", created=1, waited=0)]
+    check, _ = run_check(verify.check_case_chain, tables, None, NOW)
+    assert check.title == "case chain for CASE-1"
+    assert "MISSING: accepted dispatch with a task id" in check.details
+
+
+@pytest.mark.parametrize("case_id", [None, "CASE-1"])
+def test_case_chain_counts_a_redelivered_dispatch_as_delivered(case_id):
+    tables = healthy()
+    tables["dispatch"] = [dispatch("E1", status="duplicate")]
+    check, _ = run_check(verify.check_case_chain, tables, case_id, NOW)
+    assert (check.title, check.status) == ("case chain for CASE-1", "PASS")
+
+
+def test_case_chain_ignores_triage_rows_without_a_case():
+    tables = healthy()
+    tables["dispatch"] = [dispatch("T", case="", status="triage", task="")]
+    check, _ = run_check(verify.check_case_chain, tables, None, NOW)
+    assert check.status == "FAIL"
+    assert "no dispatch rows with a case" in check.title
 
 
 def test_case_chain_falls_back_to_any_dispatch_when_none_routed():
@@ -423,12 +514,35 @@ def test_main_returns_one_when_any_check_fails(monkeypatch, capsys):
     assert "1 failing check(s)" in output
 
 
+def test_one_failed_query_fails_only_its_own_check(monkeypatch, capsys):
+    fake = FakeSql(healthy())
+    fake.failing = {"source_record"}   # a module that was not republished
+    patch_main(monkeypatch, fake)
+    assert verify.main(["--heartbeat-wait", "0"]) == 1
+    output = capsys.readouterr().out
+    assert "[FAIL] case chain: check could not run" in output
+    assert "RuntimeError: SQL read failed (HTTP 400)" in output
+    assert "[PASS] accounting periods" in output
+    assert "outbox rows not done" in output
+    assert "1 failing check(s)" in output
+
+
+def test_an_unusable_stored_case_id_does_not_lose_the_report(monkeypatch, capsys):
+    tables = healthy()
+    tables["dispatch"] = [dispatch("E1", case="CASE 1; bad")]
+    patch_main(monkeypatch, FakeSql(tables))
+    assert verify.main(["--heartbeat-wait", "0"]) == 1
+    output = capsys.readouterr().out
+    assert "ValueError: case id contains unsupported characters" in output
+    assert "[PASS] first_hop rows" in output
+
+
 def test_report_lists_failures_and_round_trips():
     fake = FakeSql(healthy())
     reader = fake.reader()
     try:
         checks = verify.run(reader, heartbeat_wait=0, clock=lambda: NOW)
-        assert [check.status for check in checks] == ["PASS"] * 4 + ["PASS", "INFO", "INFO"]
+        assert [check.status for check in checks] == ["PASS"] * 6 + ["INFO", "INFO"]
         text = verify.report(checks, reader, NOW)
         assert text.splitlines()[0] == f"FreightLine cutover verification: {SERVER} / {DATABASE}"
         assert f"{len(reader.timings)} SQL round trips" in text

@@ -484,6 +484,10 @@ def test_handoff_files_hold_only_their_own_token_and_machine_switches(monkeypatc
             assert (values.get("SOURCE_DATA_BACKEND") == "spacetime") == (actor in AGENTS or actor == "router")
             assert (values.get("FIRST_HOP_TRANSPORT") == "spacetime") == (actor == "router")
             assert (values.get("DISPATCH_POLL_SECONDS") == "1") == (actor == "router")
+        # The router reads this file for its identity checks, so no handoff file may say to unset it for everyone.
+        router = (admin.directory / "handoff" / "router.env").read_text()
+        assert "carrier identity against the file at SOURCE_DATA_PATH" in router
+        assert "must be unset" not in router + (admin.directory / "services.env").read_text()
         assert "voice_desk" in AGENTS
         assert "validator" in AGENTS
         for actor in ("ingest", "harness", "evaluator"):

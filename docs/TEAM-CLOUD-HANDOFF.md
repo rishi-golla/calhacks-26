@@ -19,21 +19,32 @@ If you have work in progress, keep it on your branch and merge `origin/main` aft
 
 ## Who runs what
 
-The demo stack spans two machines that both reach Maincloud outbound; neither needs to reach
-the other. Each machine runs **one checkout, on `main`, and one copy of each process**.
+The stack has two halves, intake and agents. Both reach Maincloud outbound and neither needs to
+reach the other, so they can share a machine or not. **Since Oct 25, 2026 both have run on the Mac,
+in the main checkout**; the original plan put intake on the ASUS, and these commands work for either.
+Each machine runs **one checkout, on `main`, and there is one copy of each process overall**.
 
-| Machine | Processes | Cloud settings, loaded after the app `.env` |
+| Half | Processes | Cloud settings, loaded after the app `.env` |
 |---|---|---|
-| ASUS | Redis, `make sim`, `make ingest` (`ingest.main`), `make router` (`router.main`), and the vLLM containers behind `harness/server.py` | `handoff/ingest.env` for ingest, `handoff/router.env` for the router (plus `harness.env` if harness LLM telemetry is wired) |
-| Mac, main checkout | PostgreSQL, the nine agents (`make live-agents`, :9101–9109), the dispatch worker (`common.review_worker`), the gateway (`make live-gateway`, :9000), the Elastic recall sync (`common.agent_recall --sync --loop 60`), the dashboard (`make web`) | the combined `services.env`, copied to `data/w2/at350-freightops/services.env`; the worker delivers outbox rows as the `router` identity |
+| Intake: the Mac main checkout since Oct 25 (or the ASUS) | Redis, `make sim`, `make ingest` (`ingest.main`), `make router` (`router.main`); the vLLM containers behind `harness/server.py` run on the ASUS only, and a router that cannot reach them routes with its rules | `handoff/ingest.env` for ingest, `handoff/router.env` for the router (plus `harness.env` if harness LLM telemetry is wired) |
+| Agents: the Mac main checkout | PostgreSQL, the nine agents (`make live-agents`, :9101–9109), the dispatch worker (`common.review_worker`), the gateway (`make live-gateway`, :9000), the Elastic recall sync (`common.agent_recall --sync --loop 60`), the dashboard (`make web`) | the combined `services.env`, copied to `data/w2/at350-freightops/services.env`; the worker delivers outbox rows as the `router` identity |
 
-The ASUS router enqueues each first hop into `routing_outbox` (`FIRST_HOP_TRANSPORT=spacetime`);
-the Mac worker claims it every `DISPATCH_POLL_SECONDS` (1 s) and pushes it to the local agent over
+The router enqueues each first hop into `routing_outbox` (`FIRST_HOP_TRANSPORT=spacetime`);
+the dispatch worker claims it every `DISPATCH_POLL_SECONDS` (1 s) and pushes it to the local agent over
 A2A. The router and the worker share the `router` identity, and only the worker claims rows.
 Agents read per-case source truth from the `source_record` table that ingest mirrors
-(`SOURCE_DATA_BACKEND=spacetime`), so the Mac needs no `data/source.json`.
+(`SOURCE_DATA_BACKEND=spacetime`), so they need no `data/source.json`.
 
-**Ingest and the router must use one database.** Both run on the ASUS from the same handoff set,
+**The router does need that file.** Its carrier-identity checks (USDOT, payee, sender domain)
+compare each invoice with the verified directory in the file at `SOURCE_DATA_PATH`, whatever
+`SOURCE_DATA_BACKEND` says. With no directory it trusts the first values a carrier sends, so a bad
+first invoice raises no flag and becomes the baseline. Leave `SOURCE_DATA_PATH` unset when ingest
+runs in the same checkout: the router then reads the file ingest writes
+(`$SIM_DATA_DIR/source.json`). If ingest runs in another checkout, set it in `.env` to that
+checkout's `source.json`. The router's first log lines say which file it uses and how many companies
+it holds, or warn that there is none.
+
+**Ingest and the router must use one database.** Both load the same handoff set,
 so their `SPACETIME_URL` and `SPACETIME_DB` match. `enqueue_first_hop` refuses a case that ingest
 has not opened in that database (HTTP 530), so a split leaves every routed event refused and,
 after repeated refusals, dead-lettered.
@@ -50,36 +61,62 @@ Two loaders do this differently:
   `scripts.local_env.load_live_env`) apply `.env`, then `data/w2/<SPACETIME_DB>/services.env`,
   then `data/live/runtime.env`. Each file overrides the previous one **and the shell**.
 
-ASUS, one terminal per process:
+Intake, one terminal per process. Each line stands alone and stops if a file is missing, so a
+router never starts on `.env` by itself. Ingest:
 
 ```bash
-H=data/w2/maincloud/at350-freightops/handoff
-set -a; . ./.env; . "$H/ingest.env"; set +a; make ingest     # terminal 1
-set -a; . ./.env; . "$H/router.env"; set +a; make router     # terminal 2
-make sim                                                     # terminal 3, once both machines are up
+set -a && . ./.env && . ./data/w2/maincloud/at350-freightops/handoff/ingest.env && set +a && make ingest
 ```
 
-Mac, in the main checkout. One-time profile setup, after each regeneration:
+Router:
+
+```bash
+set -a && . ./.env && . ./data/w2/maincloud/at350-freightops/handoff/router.env && set +a && make router
+```
+
+Simulator, once ingest, the router and the agents are up:
+
+```bash
+make sim
+```
+
+Agents, in the Mac main checkout. One-time profile setup, after each regeneration:
 
 ```bash
 cp data/w2/maincloud/at350-freightops/services.env data/w2/at350-freightops/services.env
-# .env: SPACETIME_URL/SPACETIME_DB pointing at Maincloud, FREIGHTOPS_MODE=live, POSTGRES_URL,
-#   OpenAI key, distinct A2A tokens. Delete SOURCE_DATA_PATH from .env and data/live/runtime.env;
-#   scripts/live_sponsors.py writes it to both, so do not rerun it after the cutover.
-#   data/live/runtime.env is applied last: it must not set SPACETIME_TIMEOUT_SECONDS or
-#   SOURCE_DATA_BACKEND.
 ```
+
+Then check the two private files that surround it:
+
+- `.env`: `SPACETIME_URL` and `SPACETIME_DB` pointing at Maincloud, `FREIGHTOPS_MODE=live`,
+  `POSTGRES_URL`, the OpenAI key and distinct A2A tokens.
+- `data/live/runtime.env` is applied last, so it must not set `SPACETIME_TIMEOUT_SECONDS` or
+  `SOURCE_DATA_BACKEND`. If it sets `SPACETIME_URL` or `SPACETIME_DB`, they must be the Maincloud
+  values: a database that does not exist makes every agent answer `/readyz` 503.
+- `scripts/live_sponsors.py` writes the path of its small sponsor dataset to `SOURCE_DATA_PATH` in
+  both. Remove that line, because the router would use it as the carrier directory, and do not
+  rerun the script after the cutover.
 
 The copied `services.env` carries every token plus `SPACETIME_TIMEOUT_SECONDS=15`,
 `SOURCE_DATA_BACKEND=spacetime` and `DISPATCH_POLL_SECONDS=1`, which override the `.env` values.
-Then, one terminal each:
+Then, one terminal each: the nine agents (:9101–9109), the gateway (:9000), the dispatch worker,
+and the dashboard with `web/.env.local` as below.
 
 ```bash
-make live-agents                       # nine agents on :9101-9109
-make live-gateway                      # :9000
+make live-agents
+```
+
+```bash
+make live-gateway
+```
+
+```bash
 .venv/bin/python -u -c "from scripts.local_env import load_live_env; load_live_env(); \
-import runpy; runpy.run_module('common.review_worker', run_name='__main__')"   # dispatch worker
-make web                               # with web/.env.local as below
+import runpy; runpy.run_module('common.review_worker', run_name='__main__')"
+```
+
+```bash
+make web
 ```
 
 The recall sync runs beside them as `common.agent_recall --sync --loop 60`, with the Elastic
@@ -106,15 +143,16 @@ ride with the actor:
 | `ingest.env`, `harness.env`, `evaluator.env` | nothing else |
 | `services.env` (all tokens, no `SPACETIME_ACTOR`) | `SOURCE_DATA_BACKEND=spacetime`, `FIRST_HOP_TRANSPORT=spacetime`, `DISPATCH_POLL_SECONDS=1`, for the single-checkout live launchers |
 
-The files are generated, never edited by hand. To pick up a change to the generator, run in the
-checkout that holds `identities.json`:
+The files are generated, never edited by hand. To pick up a change to the generator, run this in the
+checkout that holds `identities.json`. It rewrites `services.env` and every file in `handoff/`
+without a cloud request:
 
 ```bash
-.venv/bin/python -m scripts.spacetime_cloud handoff   # rewrites services.env and handoff/*.env; no cloud request
+.venv/bin/python -m scripts.spacetime_cloud handoff
 ```
 
 `provision` rewrites them too. Then copy `services.env` into the live profile as shown above,
-and send each owner only their files, privately; the ASUS needs `ingest.env` and `router.env`.
+and send each owner only their files, privately; intake on the ASUS needs `ingest.env` and `router.env`.
 Never add tokens to `NEXT_PUBLIC_*` settings. Local-server tokens do
 not work on Maincloud. These are SpacetimeDB credentials, not A2A authentication tokens or
 model-provider API keys; live execution additionally needs the PostgreSQL, Redis, model
@@ -129,24 +167,31 @@ Use `SpacetimeClient(actor="<actor>")` in Python.
 Alan, once per module change. A wrong database, a missing token or an unpublished reducer makes
 ingest dead-letter each routed raw entry after three refusals (replay `<RAW_STREAM>:dead_letter`
 to recover), and the router's `enqueue_first_hop` is refused the same way. So the module is
-republished and provisioned first, and ingest starts last:
+republished and provisioned first, and ingest starts last. Run this on `main` with the module change
+merged; `spacetime login show` must print the at350 publisher identity before you go on:
 
 ```bash
-make w2-check                         # on main, with the module change merged
-spacetime login show                  # must print the at350 publisher identity
+make w2-check
+spacetime login show
+```
+
+```bash
 spacetime publish at350-freightops --server maincloud \
   --module-path spacetime/module/spacetimedb --no-config \
   --delete-data=never --yes=remote --yes=skip-login
 make spacetime-generate
 .venv/bin/python -m scripts.spacetime_cloud provision
-make cloud-verify VERIFY_ARGS="--heartbeat-wait 0"     # agent_config 9/9 and periods open
+make cloud-verify VERIFY_ARGS="--heartbeat-wait 0"
 ```
 
-Then start the Mac, then the ASUS (`ingest`, `router`, and `sim` last). If a database is ever
-recreated under the same name, delete `$SIM_DATA_DIR/source_mirror.json` on the ASUS so ingest
+At this point `cloud-verify` should show `agent_config` 9/9 and every period open. It still exits 1
+while the agents are down, because the heartbeat check fails; that is expected here.
+
+Then start the agents, then intake (`ingest`, `router`, and `sim` last). If a database is ever
+recreated under the same name, delete `$SIM_DATA_DIR/source_mirror.json` where ingest runs so it
 resends every source record.
 
-## One stack per machine
+## One stack at a time
 
 On the evening of Oct 24, 2026 two full fleets wrote to `at350-freightops` from Alan's Mac:
 
@@ -156,23 +201,41 @@ On the evening of Oct 24, 2026 two full fleets wrote to `at350-freightops` from 
 | `traycer-witty-raven` worktree | agents :9201–9209, `router.main`, `ingest.main`, `gateway.app` :9010 | returns to a local database |
 
 While both target the cloud they heartbeat the same nine `agent` rows, so `card_url` flips
-between their ports and either fleet may answer a task. After the cutover only the main
-checkout writes to `at350-freightops` from the Mac, with agents on :9101–9109, one worker, one
-gateway and no `router.main` or `ingest.main` (those belong on the ASUS). Anything else running
-on the Mac targets a local database. To verify:
+between their ports and either fleet may answer a task. On Oct 25 it happened again from another
+machine: that fleet used the same ports and identities, so `card_url` never changed, and it claimed
+outbox rows until the identities were rotated. After the cutover only the main checkout writes to
+`at350-freightops` from the Mac, with agents on :9101–9109, one worker, one gateway, and one
+`ingest.main` and `router.main` unless intake runs on the ASUS. Anything else running on the Mac
+targets a local database.
+
+To verify, first list every FreightLine process with the checkout it runs from. Maincloud writers
+must come only from the main checkout:
 
 ```bash
-# Every FreightLine process with the checkout it runs from: Maincloud writers only from the main checkout
 pgrep -f 'agents\.[a-z_]+\.main|common\.review_worker|common\.agent_recall|router\.main|ingest\.main|gateway\.app|scripts\.live_gateway' |
   while read pid; do printf '%s %s ' "$pid" "$(lsof -a -p "$pid" -d cwd -Fn | sed -n 's/^n//p')"; ps -o command= -p "$pid"; done
-# Launch-time database of processes that received it in their environment (not in-process loaders)
+```
+
+Then the launch-time database of processes that received it in their environment (the live launchers
+load theirs in-process, so they show nothing here):
+
+```bash
 pgrep -f 'agents\.[a-z_]+\.main|router\.main|ingest\.main|gateway\.app' |
   while read pid; do printf '%s ' "$pid"; ps -Eww -o command= -p "$pid" | tr ' ' '\n' | grep -E '^SPACETIME_(URL|DB)=' | tr '\n' ' '; echo; done
-# From the cloud: card ports 9101-9109 only, nine heartbeats advancing, no card moving between reads
+```
+
+Then from the cloud, which also covers other machines:
+
+```bash
 make cloud-verify VERIFY_ARGS="--readyz"
 ```
 
-Run the same `pgrep` on the ASUS: one `ingest.main`, one `router.main`, no agents.
+Expect card ports 9101–9109 only, nine heartbeats advancing, and a pass on "one fleet". That check
+counts each agent's heartbeats over the last 5 minutes. One process writes about 20 and the check
+fails above 24, so it catches a second fleet on another machine with the same ports, once that fleet
+has run for a minute or two. Several restarts within 5 minutes can also trip it. It does not see a
+second `review_worker`, `ingest.main` or `router.main`, so run the first `pgrep` on every machine that
+holds the credentials.
 
 ## Dashboard
 
@@ -202,7 +265,7 @@ decide an approval in the dashboard, and the parked task resumes on its own afte
 ## Troubleshooting
 
 - `make cloud-verify` prints the cutover checklist from anonymous SQL: agent defaults, heartbeats,
-  accounting periods, the newest case's source → case → dispatch → task chain, stale first hops,
+  one fleet, accounting periods, the newest delivered case's source → case → dispatch → task chain, stale first hops,
   enqueue-to-accept latency and the outbox backlog with `last_error`. Add `--readyz` on the Mac.
 - `Cloud actor ... already has another active identity`: you ran provisioning
   from a checkout without the original credentials. Use the supplied service file.

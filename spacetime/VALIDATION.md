@@ -92,18 +92,26 @@ went pending → processing → done in one attempt and the dispatch row queued 
 cloud round trips). Carrier Settlement ran live: `openai/gpt-6-luna`, six tool calls beginning
 with `read_load_record` served from `source_record`, 15 audit rows, outcome `approve` at 0.8,
 completed 22 s after acceptance. The worker then delivered the resulting `review_output` to the
-Validator. No 530s and no `SourceUnavailable` occurred. Cosmetic verifier bug: the chain line
-"task … completed" prints the task's `started_at`, not its completion time.
+Validator. No 530s and no `SourceUnavailable` occurred.
 
 `make cloud-verify` (`scripts/cloud_verify.py`) prints the checklist from anonymous SELECTs
 and exits 1 when a check fails; `--readyz` adds the agents' readiness from the Mac.
 
+**Verifier corrections after the cutover.** The Oct 24 results below came from the first version,
+whose heartbeat check could not see a second fleet on another machine: every machine advertises the
+same ports. The "one fleet" check now counts `agent_heartbeat` rows in `change_set`. Its limit, 24
+per agent in 5 minutes, comes from `carrier_ap` on Maincloud for Oct 24 20:00 to Oct 26 00:00 UTC
+(3,809 rows): single-fleet windows never passed 20, and the two-fleet periods (Oct 25 08:40–09:05,
+09:55–11:05 and 14:50–15:40 UTC) mostly ran at 29 to 39. The case chain also no longer fails when the newest event was
+queued a moment ago or was redelivered, and one failed query no longer loses the report.
+
 | Check | How | Maincloud result |
 |---|---|---|
 | `agent_config` has nine rows including `documents` | `cloud-verify` | PASS, 9/9 (Oct 24 22:17 PDT) |
-| nine `agent` rows, Mac `card_url`, `last_seen` advancing (15 s heartbeat) | `cloud-verify` (two reads 20 s apart; flags a card that moves between fleets) | PASS, 9/9 at 127.0.0.1:9101–9109, all seen within 45 s |
+| nine `agent` rows, Mac `card_url`, `last_seen` advancing (15 s heartbeat) | `cloud-verify` (two reads 20 s apart; flags a card that moves between fleets on different ports) | PASS, 9/9 at 127.0.0.1:9101–9109, all seen within 45 s |
+| one fleet, on any machine and port | `cloud-verify` ("one fleet": heartbeats per agent over 5 min) | added after the cutover; not yet run against a live fleet |
 | accounting periods: current month plus 18 open | `cloud-verify` | PASS, 19/19 (2026-10 to 2028-04) |
-| a new simulator load yields `source_record` → `case` → `dispatch` queued → accepted → `task` / `delegation_edge`, in that order | `cloud-verify` case chain (newest routed case, or `--case`) | PASS for the synthetic first hop `--case CASE-LD-1025-1FF2EA39` (source records, enqueue, accepted +3.4 s, task, outbox done); the newest *simulator* case still shows direct-A2A dispatches and no source record until the ASUS ingest and router restart on `main` |
+| a new simulator load yields `source_record` → `case` → `dispatch` queued → accepted → `task` / `delegation_edge`, in that order | `cloud-verify` case chain (newest delivered case, or `--case`) | PASS for the synthetic first hop `--case CASE-LD-1025-1FF2EA39` (source records, enqueue, accepted +3.4 s, task, outbox done); the newest *simulator* case still shows direct-A2A dispatches and no source record until the ASUS ingest and router restart on `main` |
 | no `first_hop` row older than 60 s while the worker is up | `cloud-verify` | PASS, 0 |
 | outbox backlog by kind with `last_error` | `cloud-verify` | 170 not done: 169 `review_followup` pending + 1 processing, all `SourceUnavailable` (tasks from other hosts); inert under the worker's exhaustion rule |
 | dashboard on Maincloud shows the case within seconds | browser on `web/.env.local` pointed at Maincloud | PASS (22:25 PDT): a dashboard built from `main` with `web/.env.local` on Maincloud showed "Live", 9/9 agents online, and the case page for `CASE-LD-1025-1FF2EA39` with the first hop "Routed → Carrier Settlement · delivered by dispatch worker", the 22 s `process_carrier_invoice` task ending `approve`, and the Validator `review_output` ending `pass` |

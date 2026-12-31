@@ -17,11 +17,15 @@ Approval secrets, idempotency receipts, and chain bookkeeping remain private tab
 ## Update the deployed module
 
 Use the publisher's existing CLI session, on `main`, and run the whole sequence;
-`provision` is what fills the rows a publish cannot:
+`provision` is what fills the rows a publish cannot. `spacetime login show` must match the publisher
+identity above before you publish:
 
 ```bash
-make w2-check                          # Python, module tests and build, dashboard
-spacetime login show                   # must match the publisher identity above
+make w2-check
+spacetime login show
+```
+
+```bash
 spacetime publish at350-freightops --server maincloud \
   --module-path spacetime/module/spacetimedb --no-config \
   --delete-data=never --yes=remote --yes=skip-login
@@ -29,6 +33,9 @@ make spacetime-generate
 .venv/bin/python -m scripts.spacetime_cloud provision
 make cloud-verify VERIFY_ARGS="--heartbeat-wait 0"
 ```
+
+`cloud-verify` exits 1 while the agents are down, because its heartbeat check fails; at this point
+look only for `agent_config` 9/9 and every period open.
 
 After the publish that adds the case-settlement rule, run the one-time sweep once so cases
 written before it settle too (idempotent; it never touches `human_owned` cases or reopens
